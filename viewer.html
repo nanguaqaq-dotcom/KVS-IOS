@@ -1,0 +1,77 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Apex · KSV</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;max-width:1000px;height:100vh;height:100dvh;padding:14px;background:#091323;color:#eff7ff;font:15px system-ui;display:flex;flex-direction:column;gap:10px}section{display:flex;align-items:center;justify-content:space-between;gap:6px}b{letter-spacing:2px;color:#60eed7}canvas{flex:1;min-height:0;width:100%;border-radius:18px;background:radial-gradient(ellipse at center,#19304a,#101d30)}button,label,select{background:#20344e;color:white;padding:10px;border:none;border-radius:12px;font:inherit;max-width:45%}label,#play{background:#60eed7;color:#071a26;font-weight:bold}input{width:100%;accent-color:#60eed7}output{font:15px monospace}small{color:#a9c5dc;overflow-wrap:anywhere} @media(max-height:450px){body{gap:4px;padding:5px}button,label,select{padding:6px}}
+</style>
+<section><b>APEX / KSV</b><label>导入录像<input type=file hidden id=file></label></section>
+<section><small id=info>从「文件」选择 .ksv · 本地解析</small><select hidden id=driver></select></section>
+<canvas id=map></canvas>
+<section><output id=clock>00:00.000</output><small id=best></small></section>
+<input type=range min=0 max=1 step=0.001 value=0 id=seek>
+<section><button id=play>播放</button><button id=view>全图</button><select id=rate><option>0.25×</option><option>0.5×</option><option selected>1×</option><option>2×</option><option>4×</option></select></section>
+<script>
+// Codec from kbl13350/KartSim client/src/game/ghost/ksv-codec.ts
+/*CODEC*/
+const [file,info,driver,map,clock,best,seek,play,view,rate]=['file','info','driver','map','clock','best','seek','play','view','rate'].map(id=>document.getElementById(id))
+const ctx=map.getContext('2d'), fmt=s=>new Date(Math.round(s*1000)).toISOString().slice(14,23)
+let rec,a=[],t=0,end=0,run=false,follow=false,last=0,x0,y0,dx,dy
+async function decode(bytes){
+ let raw,body
+ const adapter={inflate(p){raw=p;throw Error('inflate')}}
+ try{return decodeKsvFile(bytes,0,adapter)}catch(e){if(!raw){return decodeKsvFile(bytes,2000,adapter)}}
+ const reader=new Blob([raw]).stream().pipeThrough(new DecompressionStream('deflate')).getReader()
+ let chunks=[],size=0
+ while(true){const {done,value}=await reader.read();if(done)break
+ if((size+=value.length)>16777216){await reader.cancel();throw Error('解压数据过大')}chunks.push(value)}
+ body=new Uint8Array(await new Blob(chunks).arrayBuffer())
+ const zip={inflate:()=>body}
+ try{return decodeKsvFile(bytes,0,zip)}catch{return decodeKsvFile(bytes,2000,zip)}
+}
+file.onchange=async()=>{
+ const f=file.files[0];if(!f)return
+ file.disabled=true;run=false;a=[];best.textContent='';driver.hidden=true;info.textContent='读取中…'
+ try{
+ if(f.size>8388608)throw Error('文件超过 8 MB')
+ rec=await decode(new Uint8Array(await f.arrayBuffer()))
+ driver.replaceChildren()
+ rec.records.forEach((r,i)=>{if(r.stamps.length>1)driver.add(new Option(rec.players[i]?.playerName||'车手 '+(i+1),i))})
+ if(!driver.length)throw Error('没有轨迹')
+ driver.hidden=false;info.textContent=rec.trackName
+ best.textContent=rec.bestTimeMs>0&&rec.bestTimeMs<3600000?'最佳 '+fmt(rec.bestTimeMs/1000):''
+ choose()
+ }catch(e){info.textContent='无法读取 · '+e.message}
+ finally{file.value='';file.disabled=false;draw()}
+}
+function choose(){
+ a=rec.records[driver.value].stamps.map(p=>({...p,time:p.time/10})).sort((p,q)=>p.time-q.time)
+ let l=Infinity,r=-Infinity,u=Infinity,d=-Infinity
+ for(let i=0;i<a.length;i++){const p=a[i]
+ if(i)for(const k of ['x','y'])p[k]+=65536*Math.round((a[i-1][k]-p[k])/65536)
+ l=Math.min(l,p.x);r=Math.max(r,p.x);u=Math.min(u,p.y);d=Math.max(d,p.y)}
+ x0=(l+r)/2;y0=(u+d)/2;dx=r-l||1;dy=d-u||1
+ t=0;end=seek.max=Math.max(.1,a.at(-1).time);end=Number(end);start()
+}
+function start(){if(!a.length)return;if(t>=end)t=0;run=true;last=performance.now();draw()}
+driver.onchange=choose
+play.onclick=()=>{if(run){run=false;draw()}else start()}
+seek.oninput=()=>{t=+seek.value;draw()}
+view.onclick=()=>{follow=!follow;view.textContent=follow?'跟随':'全图';draw()}
+function draw(){
+ const w=map.clientWidth,h=map.clientHeight,s=Math.min(devicePixelRatio,2)
+ if(map.width!==Math.round(w*s)||map.height!==Math.round(h*s)){map.width=Math.round(w*s);map.height=Math.round(h*s)}
+ ctx.setTransform(s,0,0,s,0,0);ctx.clearRect(0,0,w,h)
+ play.textContent=run?'暂停':'播放';seek.value=t;clock.textContent=a.length?fmt(t)+' / '+fmt(end):'00:00.000'
+ if(!a.length){ctx.fillStyle='#9ab2cc';ctx.textAlign='center';ctx.font='16px system-ui';ctx.fillText('请选择 KSV 录像',w/2,h/2);return}
+ let lo=0,hi=a.length-1
+ while(hi-lo>1){let m=(lo+hi)>>1;if(a[m].time<=t)lo=m;else hi=m}
+ const p=a[lo],q=a[hi],f=Math.max(0,Math.min(1,(t-p.time)/(q.time-p.time||1))),x=p.x+(q.x-p.x)*f,y=p.y+(q.y-p.y)*f
+ const z=.85*Math.min(w/dx,h/dy)*(follow?4:1),X=v=>w/2+(v-(follow?x:x0))*z,Y=v=>h/2-(v-(follow?y:y0))*z
+ ctx.lineJoin=ctx.lineCap='round'
+ for(const full of [true,false]){
+ ctx.beginPath();for(let i=0;i<=(full?a.length-1:lo);i++)ctx.lineTo(X(a[i].x),Y(a[i].y))
+ if(!full)ctx.lineTo(X(x),Y(y))
+ ctx.strokeStyle=full?'#49627d':'#60eed7';ctx.lineWidth=full?8:4;ctx.stroke()}
+ ctx.beginPath();ctx.arc(X(x),Y(y),7,0,Math.PI*2);ctx.fillStyle='#ffac53';ctx.fill();ctx.strokeStyle='white';ctx.lineWidth=2;ctx.stroke()
+}
+function tick(now){if(run){t=Math.min(end,t+Math.max(0,now-last)/1000*parseFloat(rate.value));last=now;if(t>=end)run=false;draw()}requestAnimationFrame(tick)}
+new ResizeObserver(draw).observe(map);requestAnimationFrame(tick)
+</script></html>
